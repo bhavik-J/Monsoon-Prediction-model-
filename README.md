@@ -8,6 +8,21 @@ ensemble-uncertainty impacts.
 **Team YC backed:** Abhimanyu ([@AbhimanyuGit2507](https://github.com/AbhimanyuGit2507)) ·
 Bhavik Jain ([@bhavik-J](https://github.com/bhavik-J))
 
+## Why this exists
+India's farmers, flood managers, power grids and city planners all ask the same kind of question: *what happens if…?*
+What if the Bay of Bengal stays 2 °C warmer for two weeks? What if the monsoon stalls over the Arabian Sea in July?
+Running a full physics weather model for every such question takes supercomputers and hours. Monsoon Multiverse
+answers it in **about 2 seconds on a laptop CPU**, with no internet:
+
+- **Timeline Prime:** a 1–14 day forecast from the last 3 real days.
+- **Alternate universes:** apply a local shock (warmer sea, drier air, weaker wind, anywhere you draw a box) and get a
+  second, physically consistent forecast. The difference between the two is the shock's effect, day by day.
+- **Impacts, not just weather:** every rollout is turned into heat stress, flood risk, crop water stress, wind and solar
+  energy, and calibrated uncertainty, so a non-meteorologist can read what the shock means on the ground.
+- **Reverse what-if:** pick an outcome ("40 mm of rain over Mumbai on day 3") and the model works backwards to the
+  smallest realistic change to today's weather that would cause it.
+
+## Project layout
 ```
 serve.py            inference server (FastAPI, offline, CPU) — POST /health, /simulate, /inverse
 core/               MonsoonNet: data + splits, network + ensemble, losses, inverse shock search
@@ -19,7 +34,96 @@ weights_v2/         submitted ensemble (3 seeds) + climatology/static maps (~40 
 model.py, weights/, train_baseline.py   first baseline model (used automatically if weights_v2/ is absent)
 dashboard/          interactive map dashboard (static HTML/JS, separate from the server)
 brief/              2-page brief (PDF) and the script that builds it
+tests/              scenario checks, dashboard-formula checks, Stage-1 rehearsal against a live server
+eval/               held-out scores and diagnostics (JSON) + the script that makes them
+docs/DEMO.md        4-minute live demo script
 ```
+
+## How it works
+
+### The data
+Six daily variables on a 32 × 36 grid at 1° (~110 km) covering India and its seas: 2 m temperature (`t2m`), daily rain
+(`tp`), 10 m wind east–west and north–south (`u10`, `v10`), sea-level pressure (`msl`) and total column water vapour
+(`tcwv`). Source: ERA5 reanalysis via WeatherBench 2. Rain is modelled as `log1p(mm)` and every channel is z-scored.
+Splits: **train 2005–2018, tune 2019, test 2020–2021** (never seen in training or tuning).
+
+### One simulated day = physics first, then a learned correction
+```
+ today's 6 maps ──► ① PHYSICS: semi-Lagrangian advection ──► "first guess" = today's maps carried downwind
+       │                                                                 │
+       └──► ② CNN sees 41 channels per cell ◄───────────────────────────┘
+              (last 3 days, today's anomaly, tomorrow's normal, land/terrain/lat/lon, the first guess)
+              ──► a correction: rain forming/decaying, heating/cooling, terrain, seasonal drift
+ ③ tomorrow = first guess + correction          ④ tomorrow becomes today; repeat up to 14 days
+```
+- **Physics (advection).** For every cell the model looks *upstream* along the 10 m wind to find where tomorrow's air
+  is today, and interpolates the value there. Each variable has a learned "steering" factor; all three independently
+  trained models converged to nearly the same values: rain and moisture move at ~11 % of the surface-wind distance,
+  pressure ~9 %, wind ~5–6 %, temperature ~4 % (temperature is set locally by land, sea and sunshine). Shifts are capped
+  at 2 cells/day. Because it is differentiable, it is trained together with the CNN.
+- **CNN (local correction).** 3×3 stem → 8 blocks (128 features; first 2 spatial 3×3, the rest per-cell) with
+  per-pixel LayerNorm and **FiLM** conditioning on season, a 16-number noise vector and the lead day → zero-initialised
+  3×3 head. 868 k parameters per model. The model therefore starts as pure physics and learns only what is missing.
+- **No teleporting.** The CNN only sees neighbours, so information can travel at most **5 cells (~550 km) per simulated
+  day** (measured). A shock starts inside its box and spreads outward over days, like the real atmosphere.
+
+### Training
+Almost-fair **CRPS** over 2 noise members (an ensemble loss, so the model learns uncertainty instead of blurring),
+latitude weights, ×3 weight on heavy rain, a spectral loss that punishes lost small-scale detail, a soft physics
+penalty (no negative rain/moisture) and a **1 → 4 → 10-day rollout curriculum** so errors do not drift over long
+rollouts. AdamW, cosine schedule, EMA weights; runs on CUDA, Apple MPS or CPU, time-budgeted and resumable.
+Three seeds were trained in parallel on Kaggle, Colab and an M-series Mac.
+
+### Serving
+3 seeds × 8 fixed noise members are averaged, then blended per lead day and variable with a baseline CNN and
+climatology (`clim + a·(ensemble − clim) + b·(baseline − clim)`, fitted on 2019 only), with a per-lead rain scale
+tuned for heavy-rain skill and physical clamps (rain ≥ 0, moisture ≥ 0). The noise is fixed, so the same request always
+gives the same answer and a zero shock gives exactly zero change. A start-up speed test chooses the thread count and
+ensemble size so every call stays well under 5 s on any CPU.
+
+## API
+All endpoints are `POST` with JSON; arrays are nested lists in physical units (K, mm/day, m/s, Pa, kg/m²).
+| Endpoint | Input | Output |
+|---|---|---|
+| `/health` | — | `{"status": "ready", "model_name": …}` |
+| `/simulate` | `init_states` [3, 6, 32, 36], `doy_sincos` [sin, cos] of the last day, `steps` (1–14), optional `perturbation` [6, 32, 36] added to the last day, optional `"sustained": true` | `rollout` [steps, 6, 32, 36], `inference_ms` (+ matched `baseline` when sustained) |
+| `/ensemble` | same as `/simulate` | mean, calibrated ± std and P(rain > 10 mm) per day |
+| `/inverse` | box, target rain, day | smallest trigger perturbation + sensitivity map |
+
+```bash
+curl -X POST localhost:8000/health
+```
+
+## Dashboard: what you can do
+1. **Pick a starting day** — 11 real 3-day windows: monsoon onset, peak monsoon, pre-monsoon heatwave, winter western
+   disturbance, retreating monsoon, and named events (cyclones Fani, Amphan, Nisarga, Tauktae, Yaas; Mumbai extreme rain
+   Aug 2020).
+2. **Pick a shock** — warmer Bay of Bengal, monsoon stall, or your own: any variable, add or percent, drag a box on a map.
+   Tick *Keep the shock on every day* for a persistent change (a sea that stays warm) or untick for a one-day kick.
+3. **Run** (14 days by default) and **▶ Play** through the days; every map has an enlarge / full-screen view and a
+   plain-language legend.
+4. **Explore the tabs** (all computed in the browser from the model output):
+   | Tab | What it shows |
+   |---|---|
+   | 🌦 Weather | Prime, what-if and difference maps for any variable, with wind arrows |
+   | 🔥 Heat stress | NWS heat index (temperature + humidity); danger ≥ 41 °C feels-like |
+   | 🌊 Flood risk | largest 3-day rain on land ÷ that cell's own 1-in-100-day total (≥ 1 = extreme for that place) |
+   | 🌾 Crops | 0.7 × rain shortfall vs the normal for those dates + 0.3 × share of hot days (Kharif season) |
+   | ⚡ Wind & solar | 100 m wind power density and a cloud/rain-adjusted solar resource |
+   | 🎲 Uncertainty | ensemble ± std calibrated so it matches real past errors, chance of heavy rain |
+   | 🎯 Trigger | the reverse what-if result |
+
+### One-click scenario templates (14 days, shock held every day)
+Measured change caused by the shock at day 14 (live model, this repo):
+| Template | Start | Shock | Effect at day 14 |
+|---|---|---|---|
+| 🌾 Weak monsoon → crop failure | Peak monsoon (July) | Arabian Sea: −40 % wind, −20 % moisture, +2 hPa | +1.2 pts mean crop stress, concentrated in Gujarat/Maharashtra |
+| 🌊 Bihar floods | Peak monsoon | +20 % moisture over Bihar + Nepal foothills | **+21** land cells at their 1-in-100-day rain |
+| 🌡 Warm Bay → east India rain | Peak monsoon | +3 °C, +15 % moisture over the Bay | +13 extreme-rain cells |
+| 🌀 Stronger Cyclone Amphan | May 2020 | Bay of Bengal +2 °C | +2 extreme-rain cells, 190 mm max 3-day total |
+| 🏙 Mumbai deluge | Aug 2020 | +20 % moisture off the Konkan coast | +7 extreme-rain cells, 179 mm max 3-day total |
+| 🔥 North India heatwave | Pre-monsoon | +2 °C over the plains | **+23** cells in dangerous heat |
+| 🌱 Delayed monsoon onset | June, Kerala | monsoon stall | +2.0 pts mean crop stress |
 
 ## Run (what the judges do)
 ```bash
@@ -117,3 +221,22 @@ python tests/grader_sim.py --repo .   # Stage-1 rehearsal over HTTP (see above)
 python tests/check_maps.py    # 43 checks: every dashboard map formula (run from dashboard/app.js in Node) vs an independent
                               # NumPy implementation, plus NWS heat-index table and top-of-atmosphere sunlight reference values
 ```
+
+
+## Limitations (honest)
+- 1° daily data: the model resolves regional rain bands and cyclone rain/wind fields, not a cyclone's eye, a city
+  cloudburst or hourly timing.
+- The flood index is rainfall-based. It flags regions with extreme rain relative to their own history; it is not a river
+  or inundation model (Bihar's floods are largely river floods from rain over Nepal, which is why that template's box
+  includes the foothills).
+- The crop index tracks drought-type stress (shortfall + heat); it does not model cyclone wind or waterlogging damage.
+- It is a data-driven model: very large or unrealistic shocks take it outside anything it saw in training. Keep shocks
+  around ±2–3 K, ±20–30 % moisture, ±40 % wind. A wind-only cut is avoided in the monsoon-stall preset because in the
+  data slack winds co-occur with offshore storms (correlation, not causation).
+- Trained on 2005–2018 only; skill fades towards climatology after about 7–10 days, as for any weather model.
+- Known scoring gaps: winter heavy-rain CSI is ~0 (rare events), and the one-day monsoon-stall kick can move a single
+  wet rain cell by more than 5 standard deviations.
+
+## Credits
+Built by team **YC backed** for the Track 2 "Multiverse of Monsoon" challenge. Data: ERA5 (Copernicus C3S, CC BY 4.0)
+via WeatherBench 2; scoring code: the organisers' `monsoon_r1` kit (MIT).
